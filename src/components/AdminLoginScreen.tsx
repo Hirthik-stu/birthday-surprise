@@ -1,21 +1,47 @@
 import { useState } from 'react';
 import { Lock, LogIn } from 'lucide-react';
+import type { User } from '@supabase/supabase-js';
+import { ADMIN_UID, supabase } from '../supabase';
 
 interface AdminLoginScreenProps {
-  onLogin: () => void;
+  onLogin: (user: User) => void;
 }
 
 export default function AdminLoginScreen({ onLogin }: AdminLoginScreenProps) {
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (password === 'hirthikveera') {
-      setError('');
-      onLogin();
-    } else {
-      setError('Incorrect password. Please try again.');
+    setError('');
+    setLoading(true);
+
+    try {
+      const { data, error: signInError } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      if (signInError) throw signInError;
+
+      if (data.user.id !== ADMIN_UID) {
+        const { error: signOutError } = await supabase.auth.signOut();
+        if (signOutError) {
+          throw new Error('This account is not authorized, and its session could not be cleared.');
+        }
+        throw new Error('This account is not authorized to access the dashboard.');
+      }
+
+      onLogin(data.user);
+    } catch (loginError) {
+      setError(
+        loginError instanceof Error
+          ? loginError.message
+          : 'Could not sign in. Please try again.'
+      );
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -36,25 +62,42 @@ export default function AdminLoginScreen({ onLogin }: AdminLoginScreenProps) {
         </p>
 
         <input
+          type="email"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          placeholder="Admin email"
+          autoComplete="username"
+          required
+          disabled={loading}
+          className="mt-6 w-full rounded-2xl border border-lavender-200 bg-white px-4 py-3 font-body text-ink-700 placeholder-ink-600/50 outline-none transition-all duration-300 focus:border-lavender-400 focus:ring-4 focus:ring-lavender-200/60 disabled:opacity-60"
+        />
+        <input
           type="password"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           placeholder="Admin password"
-          className="mt-6 w-full rounded-2xl border border-lavender-200 bg-white px-4 py-3 font-body text-ink-700 placeholder-ink-600/50 outline-none transition-all duration-300 focus:border-lavender-400 focus:ring-4 focus:ring-lavender-200/60"
+          autoComplete="current-password"
+          required
+          disabled={loading}
+          className="mt-3 w-full rounded-2xl border border-lavender-200 bg-white px-4 py-3 font-body text-ink-700 placeholder-ink-600/50 outline-none transition-all duration-300 focus:border-lavender-400 focus:ring-4 focus:ring-lavender-200/60 disabled:opacity-60"
         />
 
         {error && (
-          <p className="mt-4 rounded-xl bg-blush-100/80 px-4 py-2.5 text-center font-body text-xs font-semibold text-blush-600">
+          <p
+            role="alert"
+            className="mt-4 rounded-xl bg-blush-100/80 px-4 py-2.5 text-center font-body text-xs font-semibold text-blush-600"
+          >
             {error}
           </p>
         )}
 
         <button
           type="submit"
-          className="mt-6 flex w-full items-center justify-center gap-2 rounded-2xl bg-lavender-500 px-6 py-3.5 font-body text-sm font-bold uppercase tracking-widest text-white shadow-lg shadow-lavender-300/60 transition-all duration-300 hover:brightness-110 active:scale-[0.98]"
+          disabled={loading}
+          className="mt-6 flex w-full items-center justify-center gap-2 rounded-2xl bg-lavender-500 px-6 py-3.5 font-body text-sm font-bold uppercase tracking-widest text-white shadow-lg shadow-lavender-300/60 transition-all duration-300 hover:brightness-110 active:scale-[0.98] disabled:cursor-wait disabled:opacity-60"
         >
           <LogIn className="h-4 w-4" />
-          Enter Dashboard
+          {loading ? 'Signing In...' : 'Enter Dashboard'}
         </button>
       </form>
     </div>

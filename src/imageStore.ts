@@ -1,106 +1,112 @@
-import { useSyncExternalStore } from 'react';
+import {
+  getCurrentImages,
+  saveImages,
+  updateImagesLocally,
+  verifyAdminWriteAccess,
+  type SiteImages,
+} from './contentStore';
+import { IMAGE_BUCKET, supabase } from './supabase';
 
-export interface MemoryPhoto {
-  id: string;
-  src: string | null;
-  caption: string;
-}
+export { useSiteImages, type MemoryPhoto, type SiteImages } from './contentStore';
 
-export interface SiteImages {
-  memories: MemoryPhoto[];
-  visionBoard: { src: string | null };
-}
+let captionSaveTimer: number | undefined;
 
-const MAX_PHOTOS = 4;
-
-const defaultImages: SiteImages = {
-  memories: Array.from({ length: MAX_PHOTOS }, (_, i) => ({
-    id: `memory-${i + 1}`,
-    src: null,
-    caption: '',
-  })),
-  visionBoard: { src: null },
-};
-
-const STORAGE_KEY = 'birthday-site-images-v1';
-
-function loadImages(): SiteImages {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return JSON.parse(JSON.stringify(defaultImages));
-    const saved = JSON.parse(raw) as Partial<SiteImages>;
-    const memories = Array.from({ length: MAX_PHOTOS }, (_, i) => {
-      const existing = saved.memories?.[i];
-      return {
-        id: existing?.id ?? `memory-${i + 1}`,
-        src: existing?.src ?? null,
-        caption: existing?.caption ?? '',
-      };
-    });
-    return {
-      memories,
-      visionBoard: { src: saved.visionBoard?.src ?? null },
-    };
-  } catch {
-    return JSON.parse(JSON.stringify(defaultImages)) as SiteImages;
+function cancelPendingCaptionSave() {
+  if (captionSaveTimer !== undefined) {
+    window.clearTimeout(captionSaveTimer);
+    captionSaveTimer = undefined;
   }
 }
 
-let current: SiteImages = loadImages();
-const listeners = new Set<() => void>();
-
-function persist() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
+function makeStoragePath(category: 'memories' | 'vision-board', file: File): string {
+  const extension = file.name.match(/\.[a-zA-Z0-9]{1,8}$/)?.[0].toLowerCase() ?? '';
+  return `${category}/${crypto.randomUUID()}${extension}`;
 }
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+async function uploadImage(category: 'memories' | 'vision-board', file: File): Promise<string> {
+  await verifyAdminWriteAccess();
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Choose a valid image file.');
+  }
 
-export function useSiteImages(): SiteImages {
-  return useSyncExternalStore(subscribe, () => current);
-}
-
-export function setMemoryPhoto(index: number, src: string | null) {
-  current = {
-    ...current,
-    memories: current.memories.map((p, i) => (i === index ? { ...p, src } : p)),
-  };
-  persist();
-  listeners.forEach((l) => l());
-}
-
-export function setMemoryCaption(index: number, caption: string) {
-  current = {
-    ...current,
-    memories: current.memories.map((p, i) => (i === index ? { ...p, caption } : p)),
-  };
-  persist();
-  listeners.forEach((l) => l());
-}
-
-export function moveMemoryPhoto(index: number, direction: -1 | 1) {
-  const target = index + direction;
-  if (target < 0 || target >= current.memories.length) return;
-  const next = [...current.memories];
-  [next[index], next[target]] = [next[target], next[index]];
-  current = { ...current, memories: next };
-  persist();
-  listeners.forEach((l) => l());
-}
-
-export function setVisionBoardImage(src: string | null) {
-  current = { ...current, visionBoard: { src } };
-  persist();
-  listeners.forEach((l) => l());
-}
-
-export function readImageFile(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => reject(new Error('Could not read the selected file.'));
-    reader.readAsDataURL(file);
+  const path = makeStoragePath(category, file);
+  const { error } = await supabase.storage.from(IMAGE_BUCKET).upload(path, file, {
+    contentType: file.type,
+    upsert: false,
   });
+  if (error) throw error;
+  return path;
+}
+
+export async function setMemoryPhoto(index: number, file: File | null): Promise<void> {
+  cancelPendingCaptionSave();
+  const selectedPhoto = getCurrentImages().memories[index];
+  if (!selectedPhoto) {
+    throw new Error('The selected memory photo slot is unavailable.');
+  }
+
+  const path = file ? await uploadImage('memories', file) : null;
+  const src = path ? supabase.storage.from(IMAGE_BUCKET).getPublicUrl(path).data.publicUrl : null;
+  await saveImages((images) => {
+    const currentIndex = images.memories.findIndex((photo) => photo.id === selectedPhoto.id);
+    if (currentIndex < 0) {
+      throw new Error('The selected memory photo slot changed before the upload finished.');
+    }
+    return {
+      ...images,
+      memories: images.memories.map((photo, i) =>
+        i === currentIndex ? { ...photo, src, storagePath: path, bundled: false } : photo
+      ),
+    };
+  });
+}
+
+export function setMemoryCaption(index: number, caption: string): void {
+  const images = getCurrentImages();
+  const next: SiteImages = {
+    ...images,
+    memories: images.memories.map((photo, i) => (i === index ? { ...photo, caption } : photo)),
+  };
+  updateImagesLocally(next);
+  cancelPendingCaptionSave();
+  const photoId = images.memories[index]?.id;
+  captionSaveTimer = window.setTimeout(() => {
+    captionSaveTimer = undefined;
+    if (!photoId) return;
+    void saveImages((latest) => ({
+      ...latest,
+      memories: latest.memories.map((photo) =>
+        photo.id === photoId ? { ...photo, caption } : photo
+      ),
+    })).catch(() => undefined);
+  }, 400);
+}
+
+export async function moveMemoryPhoto(index: number, direction: -1 | 1): Promise<void> {
+  cancelPendingCaptionSave();
+  const images = getCurrentImages();
+  const selectedPhoto = images.memories[index];
+  if (!selectedPhoto) {
+    return;
+  }
+  const optimisticTarget = index + direction;
+  if (optimisticTarget < 0 || optimisticTarget >= images.memories.length) return;
+  await saveImages((latest) => {
+    const currentIndex = latest.memories.findIndex((photo) => photo.id === selectedPhoto.id);
+    const target = currentIndex + direction;
+    if (currentIndex < 0 || target < 0 || target >= latest.memories.length) return latest;
+    const memories = [...latest.memories];
+    [memories[currentIndex], memories[target]] = [memories[target], memories[currentIndex]];
+    return { ...latest, memories };
+  });
+}
+
+export async function setVisionBoardImage(file: File | null): Promise<void> {
+  cancelPendingCaptionSave();
+  const path = file ? await uploadImage('vision-board', file) : null;
+  const src = path ? supabase.storage.from(IMAGE_BUCKET).getPublicUrl(path).data.publicUrl : null;
+  await saveImages((images) => ({
+    ...images,
+    visionBoard: { storagePath: path, src, bundled: false },
+  }));
 }

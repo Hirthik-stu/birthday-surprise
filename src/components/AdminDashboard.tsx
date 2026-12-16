@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Eye,
   LogOut,
@@ -18,9 +18,12 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import {
+  defaultContent,
   useSiteContent,
+  useSiteDataStatus,
   saveContent,
   resetContentToDefaults,
+  retryCloudLoad,
   type SiteContent,
 } from '../contentStore';
 import {
@@ -29,7 +32,6 @@ import {
   setMemoryCaption,
   moveMemoryPhoto,
   setVisionBoardImage,
-  readImageFile,
 } from '../imageStore';
 
 type SectionKey = 'login' | 'celebration' | 'loveLetter' | 'memories' | 'visionBoard' | 'apology';
@@ -113,9 +115,30 @@ interface AdminDashboardProps {
 export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardProps) {
   const saved = useSiteContent();
   const images = useSiteImages();
+  const status = useSiteDataStatus();
   const [draft, setDraft] = useState<SiteContent>(saved);
   const [dirty, setDirty] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
+  const [imageActionError, setImageActionError] = useState<string | null>(null);
+  const [imageActionBusy, setImageActionBusy] = useState(false);
+
+  useEffect(() => {
+    if (!dirty) setDraft(saved);
+  }, [dirty, saved]);
+
+  const runImageAction = async (action: () => Promise<void>) => {
+    setImageActionError(null);
+    setImageActionBusy(true);
+    try {
+      await action();
+    } catch (error) {
+      setImageActionError(
+        error instanceof Error ? error.message : 'The image change could not be saved.'
+      );
+    } finally {
+      setImageActionBusy(false);
+    }
+  };
 
   const update = <K extends SectionKey, F extends keyof SiteContent[K]>(
     section: K,
@@ -129,17 +152,25 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
     setDirty(true);
   };
 
-  const handleSave = () => {
-    saveContent(draft);
-    setDirty(false);
-    setSavedFlash(true);
-    window.setTimeout(() => setSavedFlash(false), 2200);
+  const handleSave = async () => {
+    try {
+      await saveContent(draft);
+      setDirty(false);
+      setSavedFlash(true);
+      window.setTimeout(() => setSavedFlash(false), 2200);
+    } catch {
+      setSavedFlash(false);
+    }
   };
 
-  const handleReset = () => {
-    resetContentToDefaults();
-    setDraft(JSON.parse(JSON.stringify(saved)) as SiteContent);
-    setDirty(false);
+  const handleReset = async () => {
+    try {
+      await resetContentToDefaults();
+      setDraft(JSON.parse(JSON.stringify(defaultContent)) as SiteContent);
+      setDirty(false);
+    } catch {
+      setSavedFlash(false);
+    }
   };
 
   return (
@@ -176,7 +207,7 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
               Edit Your Surprise
             </h1>
             <p className="mt-1 text-sm text-ink-600">
-              Changes are saved to this browser and appear on the live site instantly.
+              Changes are saved to the shared site and appear across connected devices.
             </p>
           </div>
           <div className="flex flex-wrap gap-3">
@@ -189,7 +220,7 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
             </button>
             <button
               onClick={handleSave}
-              disabled={!dirty}
+              disabled={!dirty || status.saving || status.phase !== 'ready'}
               className={`flex items-center gap-2 rounded-full px-5 py-2.5 font-body text-xs font-bold uppercase tracking-wider text-white transition-all duration-300 active:scale-95 ${
                 dirty
                   ? 'bg-blush-500 shadow-lg shadow-blush-300/60 hover:brightness-110'
@@ -197,10 +228,45 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
               }`}
             >
               {savedFlash ? <Unlock className="h-3.5 w-3.5" /> : <Save className="h-3.5 w-3.5" />}
-              {savedFlash ? 'Saved!' : 'Save Changes'}
+              {status.saving ? 'Saving...' : savedFlash ? 'Saved!' : 'Save Changes'}
             </button>
           </div>
         </div>
+
+        {(status.phase === 'fallback' ||
+          status.loadError ||
+          status.saveError ||
+          status.realtimeError ||
+          status.cacheError ||
+          imageActionError ||
+          imageActionBusy) && (
+          <div
+            role={imageActionBusy ? 'status' : 'alert'}
+            className="mb-6 rounded-2xl border border-blush-200 bg-blush-50 px-5 py-4 text-sm text-ink-700"
+          >
+            {imageActionBusy && <p>Saving image changes...</p>}
+            {status.phase === 'fallback' && (
+              <p>
+                Cloud content is unavailable. Showing the saved local fallback; changes cannot be
+                synced until the connection is restored.
+              </p>
+            )}
+            {status.loadError && <p>Cloud load: {status.loadError}</p>}
+            {status.saveError && <p>Save: {status.saveError}</p>}
+            {status.realtimeError && <p>Live updates: {status.realtimeError}</p>}
+            {status.cacheError && <p>Local fallback cache: {status.cacheError}</p>}
+            {imageActionError && <p>Image: {imageActionError}</p>}
+            {status.phase === 'fallback' && (
+              <button
+                type="button"
+                onClick={() => void retryCloudLoad()}
+                className="mt-2 font-bold underline"
+              >
+                Retry cloud load
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="mb-8 flex items-center gap-3 rounded-2xl border border-blush-200 bg-blush-50 px-5 py-4 animate-fade-in-up">
           <Heart className="h-5 w-5 shrink-0 text-blush-500" fill="currentColor" />
@@ -290,16 +356,20 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button
-                      onClick={() => moveMemoryPhoto(i, -1)}
-                      disabled={i === 0}
+                      onClick={() => void runImageAction(() => moveMemoryPhoto(i, -1))}
+                      disabled={i === 0 || imageActionBusy || status.phase !== 'ready'}
                       aria-label="Move earlier"
                       className="rounded-full border border-lavender-200 p-1.5 text-lavender-500 transition-all duration-200 hover:bg-lavender-100 disabled:opacity-30"
                     >
                       <ArrowLeft className="h-3.5 w-3.5" />
                     </button>
                     <button
-                      onClick={() => moveMemoryPhoto(i, 1)}
-                      disabled={i === images.memories.length - 1}
+                      onClick={() => void runImageAction(() => moveMemoryPhoto(i, 1))}
+                      disabled={
+                        i === images.memories.length - 1 ||
+                        imageActionBusy ||
+                        status.phase !== 'ready'
+                      }
                       aria-label="Move later"
                       className="rounded-full border border-lavender-200 p-1.5 text-lavender-500 transition-all duration-200 hover:bg-lavender-100 disabled:opacity-30"
                     >
@@ -307,7 +377,8 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
                     </button>
                     {photo.src && (
                       <button
-                        onClick={() => setMemoryPhoto(i, null)}
+                        onClick={() => void runImageAction(() => setMemoryPhoto(i, null))}
+                        disabled={imageActionBusy || status.phase !== 'ready'}
                         aria-label="Remove photo"
                         className="rounded-full border border-blush-200 p-1.5 text-blush-500 transition-all duration-200 hover:bg-blush-100"
                       >
@@ -335,9 +406,10 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
                     type="file"
                     accept="image/*"
                     className="absolute inset-0 cursor-pointer opacity-0"
+                    disabled={imageActionBusy || status.phase !== 'ready'}
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
-                      if (file) setMemoryPhoto(i, await readImageFile(file));
+                      if (file) void runImageAction(() => setMemoryPhoto(i, file));
                       e.target.value = '';
                     }}
                   />
@@ -345,6 +417,7 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
                 <input
                   value={photo.caption}
                   onChange={(e) => setMemoryCaption(i, e.target.value)}
+                  disabled={imageActionBusy || status.phase !== 'ready'}
                   placeholder="Caption (optional)"
                   className="mt-3 w-full rounded-xl border border-lavender-200 bg-white px-3.5 py-2 font-body text-sm text-ink-700 outline-none transition-all duration-300 focus:border-blush-400 focus:ring-4 focus:ring-blush-200/60"
                 />
@@ -387,9 +460,10 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
                 type="file"
                 accept="image/*"
                 className="absolute inset-0 cursor-pointer opacity-0"
+                disabled={imageActionBusy || status.phase !== 'ready'}
                 onChange={async (e) => {
                   const file = e.target.files?.[0];
-                  if (file) setVisionBoardImage(await readImageFile(file));
+                  if (file) void runImageAction(() => setVisionBoardImage(file));
                   e.target.value = '';
                 }}
               />
@@ -407,7 +481,8 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
                     Preview Full Image
                   </a>
                   <button
-                    onClick={() => setVisionBoardImage(null)}
+                    onClick={() => void runImageAction(() => setVisionBoardImage(null))}
+                    disabled={imageActionBusy || status.phase !== 'ready'}
                     className="flex items-center justify-center gap-2 rounded-full border border-blush-200 bg-white px-5 py-2.5 font-body text-xs font-bold uppercase tracking-wider text-blush-500 transition-all duration-300 hover:bg-blush-100 active:scale-95"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -429,6 +504,7 @@ export default function AdminDashboard({ onLogout, onPreview }: AdminDashboardPr
           </p>
           <button
             onClick={handleReset}
+            disabled={status.phase !== 'ready' || status.saving}
             className="flex shrink-0 items-center gap-2 rounded-full border border-rosegold-300 bg-white px-5 py-2.5 font-body text-xs font-bold uppercase tracking-wider text-rosegold-500 transition-all duration-300 hover:bg-rosegold-100 active:scale-95"
           >
             <RotateCcw className="h-3.5 w-3.5" />
