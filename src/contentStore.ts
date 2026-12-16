@@ -1,5 +1,12 @@
 import { useSyncExternalStore } from 'react';
-import { IMAGE_BUCKET, isAdminUser, requireAdminUser, supabase, type Json } from './supabase';
+import {
+  IMAGE_BUCKET,
+  isAdminUser,
+  requireAdminUser,
+  requireSupabaseClient,
+  supabase,
+  type Json,
+} from './supabase';
 import type { User } from '@supabase/supabase-js';
 
 export interface LoginContent {
@@ -264,6 +271,7 @@ function normalizeContent(value: unknown): SiteContent {
 
 function publicImageUrl(storagePath: string | null): string | null {
   if (!storagePath) return null;
+  if (!supabase) return null;
   return supabase.storage.from(IMAGE_BUCKET).getPublicUrl(storagePath).data.publicUrl;
 }
 
@@ -398,7 +406,7 @@ function cacheCloudSnapshot(content: SiteContent, images: SiteImages) {
 }
 
 async function fetchCloudSnapshot(): Promise<{ content: SiteContent; images: SiteImages } | null> {
-  const { data, error } = await supabase
+  const { data, error } = await requireSupabaseClient()
     .from('birthday_site_content')
     .select('content')
     .eq('id', ROW_ID)
@@ -466,6 +474,23 @@ export async function initializeSiteData() {
   }
   if (attempt !== loadAttempt) return;
 
+  if (!supabase) {
+    const fallback = bundledData ?? loadLocalFallback();
+    applySiteData(fallback.content, fallback.images);
+    setStatus({
+      phase: bundledData ? 'ready' : 'fallback',
+      hasCloudRow: false,
+      loadError:
+        bundledData || !bundledError
+          ? null
+          : bundledError instanceof Error
+            ? bundledError.message
+            : 'Could not load the bundled birthday backup.',
+      saveError: null,
+    });
+    return;
+  }
+
   try {
     const cloudData = await fetchCloudSnapshot();
     if (attempt !== loadAttempt) return;
@@ -512,7 +537,10 @@ export async function initializeSiteData() {
 }
 
 export function subscribeToSiteDataRealtime() {
-  const channel = supabase
+  const client = supabase;
+  if (!client) return () => {};
+
+  const channel = client
     .channel('birthday-site-content-main')
     .on(
       'postgres_changes',
@@ -537,7 +565,7 @@ export function subscribeToSiteDataRealtime() {
     });
 
   return () => {
-    void supabase.removeChannel(channel);
+    void client.removeChannel(channel);
   };
 }
 
@@ -551,18 +579,19 @@ function queueWrite<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 async function persistDocument(content: SiteContent, images: SiteImages) {
-  await requireAdminUser();
-  if (currentStatus.phase !== 'ready') {
-    throw new Error('Cloud content is not available. Changes have not been synced.');
-  }
-
   const imageRevisionAtStart = imagesRevision;
   const json = toJson(serializeSiteData(content, images));
   setStatus({ saving: true, saveError: null });
 
   try {
+    const client = requireSupabaseClient();
+    await requireAdminUser();
+    if (currentStatus.phase !== 'ready') {
+      throw new Error('Cloud content is not available. Changes have not been synced.');
+    }
+
     if (currentStatus.hasCloudRow) {
-      const { data, error } = await supabase
+      const { data, error } = await client
         .from('birthday_site_content')
         .update({ content: json })
         .eq('id', ROW_ID)
@@ -573,7 +602,7 @@ async function persistDocument(content: SiteContent, images: SiteImages) {
         throw new Error('Cloud content was not updated. Check admin write permissions.');
       }
     } else {
-      const { error } = await supabase
+      const { error } = await client
         .from('birthday_site_content')
         .insert({ id: ROW_ID, content: json });
       if (error) throw error;

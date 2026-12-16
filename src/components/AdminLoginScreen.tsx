@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Lock, LogIn } from 'lucide-react';
 import type { User } from '@supabase/supabase-js';
-import { ADMIN_UID, supabase } from '../supabase';
+import { ADMIN_UID, requireSupabaseClient } from '../supabase';
 
 interface AdminLoginScreenProps {
   onLogin: (user: User) => void;
@@ -19,14 +19,15 @@ export default function AdminLoginScreen({ onLogin }: AdminLoginScreenProps) {
     setLoading(true);
 
     try {
-      const { data, error: signInError } = await supabase.auth.signInWithPassword({
+      const client = requireSupabaseClient();
+      const { data, error: signInError } = await client.auth.signInWithPassword({
         email: email.trim(),
         password,
       });
       if (signInError) throw signInError;
 
       if (data.user.id !== ADMIN_UID) {
-        const { error: signOutError } = await supabase.auth.signOut();
+        const { error: signOutError } = await client.auth.signOut();
         if (signOutError) {
           throw new Error('This account is not authorized, and its session could not be cleared.');
         }

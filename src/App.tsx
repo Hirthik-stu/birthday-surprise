@@ -34,7 +34,10 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    void supabase.auth
+    const client = supabase;
+    if (!client) return;
+
+    void client.auth
       .getSession()
       .then(({ data, error }) => {
         if (error) throw error;
@@ -47,7 +50,7 @@ export default function App() {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
+    } = client.auth.onAuthStateChange((_event, session) => {
       setAdminUser(session?.user ?? null);
     });
 
@@ -68,6 +71,11 @@ export default function App() {
 
   const exitPreview = () => setMode({ kind: 'adminDashboard' });
   const handleLogout = async () => {
+    if (!supabase) {
+      setAuthError('Supabase is not configured. Sign-out is unavailable until it is configured.');
+      return;
+    }
+
     const { error } = await supabase.auth.signOut();
     if (error) {
       console.error('Could not sign out the admin session.', error);

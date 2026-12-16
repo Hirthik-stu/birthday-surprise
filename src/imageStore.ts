@@ -5,7 +5,7 @@ import {
   verifyAdminWriteAccess,
   type SiteImages,
 } from './contentStore';
-import { IMAGE_BUCKET, supabase } from './supabase';
+import { IMAGE_BUCKET, requireSupabaseClient } from './supabase';
 
 export { useSiteImages, type MemoryPhoto, type SiteImages } from './contentStore';
 
@@ -24,13 +24,14 @@ function makeStoragePath(category: 'memories' | 'vision-board', file: File): str
 }
 
 async function uploadImage(category: 'memories' | 'vision-board', file: File): Promise<string> {
+  const client = requireSupabaseClient();
   await verifyAdminWriteAccess();
   if (!file.type.startsWith('image/')) {
     throw new Error('Choose a valid image file.');
   }
 
   const path = makeStoragePath(category, file);
-  const { error } = await supabase.storage.from(IMAGE_BUCKET).upload(path, file, {
+  const { error } = await client.storage.from(IMAGE_BUCKET).upload(path, file, {
     contentType: file.type,
     upsert: false,
   });
@@ -46,7 +47,9 @@ export async function setMemoryPhoto(index: number, file: File | null): Promise<
   }
 
   const path = file ? await uploadImage('memories', file) : null;
-  const src = path ? supabase.storage.from(IMAGE_BUCKET).getPublicUrl(path).data.publicUrl : null;
+  const src = path
+    ? requireSupabaseClient().storage.from(IMAGE_BUCKET).getPublicUrl(path).data.publicUrl
+    : null;
   await saveImages((images) => {
     const currentIndex = images.memories.findIndex((photo) => photo.id === selectedPhoto.id);
     if (currentIndex < 0) {
@@ -104,7 +107,9 @@ export async function moveMemoryPhoto(index: number, direction: -1 | 1): Promise
 export async function setVisionBoardImage(file: File | null): Promise<void> {
   cancelPendingCaptionSave();
   const path = file ? await uploadImage('vision-board', file) : null;
-  const src = path ? supabase.storage.from(IMAGE_BUCKET).getPublicUrl(path).data.publicUrl : null;
+  const src = path
+    ? requireSupabaseClient().storage.from(IMAGE_BUCKET).getPublicUrl(path).data.publicUrl
+    : null;
   await saveImages((images) => ({
     ...images,
     visionBoard: { storagePath: path, src, bundled: false },
